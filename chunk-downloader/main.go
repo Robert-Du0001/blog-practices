@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,7 +39,6 @@ func makeData(total int) []byte {
 // 测试文件放包级一份，服务端和 main 共用，main 拿它算 SHA256。
 var data = makeData(size)
 
-// newServer 和第一篇一样：handler 只有一行 ServeContent，Range 一概不碰。
 func newServer() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
@@ -75,7 +74,7 @@ func split(size int64, n int) []Chunk {
 // 它读的是自己发出去的 Range 头，跟服务端实现无关。
 type faultRT struct {
 	base  http.RoundTripper
-	mode  string // flaky / fatal / timeout
+	mode  string // ok / partial
 	mu    sync.Mutex
 	tried map[int]int
 }
@@ -92,17 +91,10 @@ func (f *faultRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	f.mu.Unlock()
 
 	switch f.mode {
-	case "flaky": // 块 0 前两次断开，第三次放行
-		if idx == 0 && cnt <= 2 {
-			return nil, fmt.Errorf("模拟网络抖动：块 0 第 %d 次请求断开", cnt)
+	case "partial": // 块 0、1 持续失败，其余正常，模拟下到一半断了两块
+		if idx == 0 || idx == 1 {
+			return nil, fmt.Errorf("模拟中断：块 %d 服务不可用（第 %d 次）", idx, cnt)
 		}
-	case "fatal": // 块 0 持续 500（快速失败，好演示取消传播）；其余块慢一点，还在下载时就被撤
-		if idx == 0 {
-			return nil, fmt.Errorf("模拟服务端故障：块 0 持续返回 500")
-		}
-		time.Sleep(400 * time.Millisecond)
-	case "timeout": // 所有请求卡住，触发单请求超时
-		time.Sleep(300 * time.Millisecond)
 	}
 	return f.base.RoundTrip(req)
 }
@@ -161,25 +153,67 @@ func fetch(ctx context.Context, client *http.Client, url string, f *os.File, c C
 	return fmt.Errorf("块 %d 重试 %d 次仍失败: %w", c.Index, maxRetries, last)
 }
 
-// download 负责整批：整批 ctx、单块失败触发取消、进度单行刷新。
-func download(parent context.Context, client *http.Client, url, dst string, cs []Chunk, done *atomic.Int64) error {
-	ctx, cancel := context.WithCancel(parent) // 一块失败就 cancel 掉其余
-	defer cancel()
+// Progress 记录一次下载任务的进度。Done[i] 为 true 表示第 i 块已完整落盘。
+type Progress struct {
+	URL  string `json:"url"`
+	Size int64  `json:"size"`
+	Done []bool `json:"done"`
+}
 
-	f, err := os.Create(dst)
+func partPath(dst string) string { return dst + ".part" }
+func metaPath(dst string) string { return dst + ".part.json" }
+
+// saveProgress 原子写元数据：先写 .tmp 再 rename，进程被杀也不会留下半截 json。
+func saveProgress(p Progress, path string) error {
+	b, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func loadProgress(path string) (Progress, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Progress{}, err
+	}
+	var p Progress
+	err = json.Unmarshal(b, &p)
+	return p, err
+}
+
+func countDone(done []bool) int {
+	c := 0
+	for _, ok := range done {
+		if ok {
+			c++
+		}
+	}
+	return c
+}
+
+// download 只下未完成的块；一块失败不再撤其余，已完成的块照常记进元数据。
+func download(ctx context.Context, client *http.Client, url, dst string, cs []Chunk, prog *Progress, done *atomic.Int64) error {
+	part := partPath(dst)
+	meta := metaPath(dst)
+	f, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	total := cs[len(cs)-1].End + 1
-	if err := f.Truncate(total); err != nil {
+	if err := f.Truncate(total); err != nil { // 已有的 .part 不会被清空，已写块保留
 		return err
 	}
 
 	stop := make(chan struct{})
 	var pw sync.WaitGroup
 	pw.Add(1)
-	go func() { // 进度单独一个协程打印，不和各块的日志抢输出
+	go func() {
 		defer pw.Done()
 		tk := time.NewTicker(300 * time.Millisecond)
 		defer tk.Stop()
@@ -195,20 +229,43 @@ func download(parent context.Context, client *http.Client, url, dst string, cs [
 	}()
 	defer func() { close(stop); pw.Wait(); fmt.Println() }()
 
+	doneCh := make(chan int, len(cs)) // 完成的块号，交给单一协程写元数据
 	errs := make(chan error, len(cs))
+	var pg sync.WaitGroup
+	pg.Add(1)
+	go func() {
+		defer pg.Done()
+		for idx := range doneCh {
+			prog.Done[idx] = true
+			if e := saveProgress(*prog, meta); e != nil {
+				errs <- e
+			}
+		}
+	}()
+
+	todo := 0
 	var wg sync.WaitGroup
 	for _, c := range cs {
+		if prog.Done[c.Index] {
+			continue // 已完成的块直接跳过，这是续传的落点
+		}
+		todo++
 		wg.Add(1)
 		go func(c Chunk) {
 			defer wg.Done()
-			if err := fetch(ctx, client, url, f, c, done); err != nil {
-				cancel() // 一块彻底失败，撤掉其余正在跑的块
-				errs <- err
+			if e := fetch(ctx, client, url, f, c, done); e != nil {
+				errs <- e // 不再 cancel 其余：坏一块不该丢掉好块的进度
+				return
 			}
+			doneCh <- c.Index
 		}(c)
 	}
+	fmt.Printf("本次下载 %d 块（跳过已完成 %d 块）\n", todo, len(cs)-todo)
 	wg.Wait()
-	close(errs)
+	close(doneCh)
+	pg.Wait()   // 等元数据协程把进度写完、错误发完
+	close(errs) // 此时再关，避免往已关闭的通道发送
+
 	var got []error
 	for e := range errs {
 		got = append(got, e)
@@ -217,73 +274,100 @@ func download(parent context.Context, client *http.Client, url, dst string, cs [
 		fmt.Println("  [错误]", e)
 	}
 	if len(got) > 0 {
-		return fmt.Errorf("%d/%d 块失败", len(got), len(cs))
+		f.Sync()
+		return fmt.Errorf("%d 个环节失败，进度已保存，重跑只补未完成的块", len(got))
 	}
 	return f.Sync()
 }
 
-func newClient(mode string) *http.Client {
-	return &http.Client{
-		Timeout: perReqTimeout,
-		Transport: &faultRT{
-			base:  http.DefaultTransport,
-			mode:  mode,
-			tried: map[int]int{},
-		},
-	}
-}
-
 func run(mode, url, dst string) error {
-	var done atomic.Int64
-	client := newClient(mode)
-	ctx, cancel := context.WithTimeout(context.Background(), batchTimeout)
-	defer cancel()
-
-	head, err := http.Head(url) // HEAD 用默认 client，不走故障注入
+	head, err := http.Head(url)
 	if err != nil {
 		return err
 	}
 	head.Body.Close()
-	cs := split(head.ContentLength, n)
-	fmt.Printf("文件 %d 字节，切成 %d 块（模式 %s）\n", head.ContentLength, len(cs), mode)
+	size := head.ContentLength
+	cs := split(size, n)
+	part, meta := partPath(dst), metaPath(dst)
 
-	err = download(ctx, client, url, dst, cs, &done)
-	fmt.Printf("完成字节: %d/%d\n", done.Load(), head.ContentLength)
-	return err
+	prog, err := loadProgress(meta)
+	if err != nil || prog.URL != url || prog.Size != size || len(prog.Done) != n {
+		prog = Progress{URL: url, Size: size, Done: make([]bool, n)}
+		fmt.Println("新任务：没有可用元数据，从头开始")
+	} else {
+		fmt.Printf("续传：已有 %d/%d 块完成，只补剩下的\n", countDone(prog.Done), n)
+	}
+	if err := saveProgress(prog, meta); err != nil {
+		return err
+	}
+
+	var done atomic.Int64
+	for i, ok := range prog.Done {
+		if ok {
+			done.Add(cs[i].End - cs[i].Start + 1) // 已完成块的字节数要计入进度
+		}
+	}
+
+	client := &http.Client{
+		Timeout:   perReqTimeout,
+		Transport: &faultRT{base: http.DefaultTransport, mode: mode, tried: map[int]int{}},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), batchTimeout)
+	defer cancel()
+	if err := download(ctx, client, url, dst, cs, &prog, &done); err != nil {
+		return err
+	}
+
+	// 全部成功：校验 .part 的内容，验过才转正
+	f, err := os.Open(part)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		f.Close()
+		return err
+	}
+	f.Close()
+	want := sha256.Sum256(data)
+	if !bytes.Equal(h.Sum(nil), want[:]) {
+		return fmt.Errorf("校验失败：.part 内容与源文件不一致，不改名")
+	}
+	if err := os.Rename(part, dst); err != nil {
+		return err
+	}
+	if err := os.Remove(meta); err != nil {
+		return err
+	}
+	fmt.Println("校验通过：.part 已改名为正式文件，元数据已删除")
+	fmt.Println("落盘 SHA256 :", hex.EncodeToString(h.Sum(nil)))
+	return nil
 }
 
 func main() {
 	srv := newServer()
 	defer srv.Close()
 	url := srv.URL + "/big.bin"
+	want := sha256.Sum256(data)
+	fmt.Println("原文件 SHA256:", hex.EncodeToString(want[:]))
 
-	fmt.Println("=== 场景一：块 0 抖两次，靠重试补齐 ===")
-	if err := run("flaky", url, "big-flaky.bin"); err != nil {
-		fmt.Println("失败:", err)
-	} else {
-		f, _ := os.Open("big-flaky.bin")
-		h := sha256.New()
-		io.Copy(h, f)
-		f.Close()
-		want := sha256.Sum256(data)
-		fmt.Println("原文件 SHA256:", hex.EncodeToString(want[:]))
-		fmt.Println("落盘 SHA256 :", hex.EncodeToString(h.Sum(nil)))
-	}
-
-	fmt.Println("\n=== 场景二：块 0 彻底失败，重试耗尽后取消其余正在下载的块 ===")
-	if err := run("fatal", url, "big-fatal.bin"); err != nil {
+	fmt.Println("\n=== 第一次：块 0、1 故障，其余 6 块照样留下 ===")
+	fmt.Println("（预期：整批失败，但 big.bin.part 和元数据都还在）")
+	if err := run("partial", url, "big.bin"); err != nil {
 		fmt.Println("失败:", err)
 	}
 
-	fmt.Println("\n=== 场景三：单请求超时（client.Timeout）===")
-	client := newClient("timeout")
-	client.Timeout = 100 * time.Millisecond // 调小一点，专门演示超时
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
-	req.Header.Set("Range", "bytes=0-1023")
-	start := time.Now()
-	_, err := client.Do(req)
-	fmt.Printf("请求耗时 %v，错误: %v\n", time.Since(start).Round(10*time.Millisecond), err)
-	if errors.Is(err, context.DeadlineExceeded) {
-		fmt.Println("（context 超时，可被 fetch 的重试逻辑接管）")
+	fmt.Println("\n=== 第二次：重跑，只补没下的 2 块 ===")
+	if err := run("ok", url, "big.bin"); err != nil {
+		fmt.Println("失败:", err)
+	}
+
+	fmt.Println("\n=== 结果 ===")
+	for _, name := range []string{"big.bin", "big.bin.part", "big.bin.part.json"} {
+		if st, err := os.Stat(name); err == nil {
+			fmt.Printf("  %-20s 存在，%d 字节\n", name, st.Size())
+		} else {
+			fmt.Printf("  %-20s 不存在\n", name)
+		}
 	}
 }
